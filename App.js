@@ -1,12 +1,13 @@
 import { StatusBar } from 'expo-status-bar';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
-  ActivityIndicator, Alert, FlatList, KeyboardAvoidingView, Modal, Platform, Pressable,
+  ActivityIndicator, Alert, FlatList, Image, KeyboardAvoidingView, Modal, Platform, Pressable,
   RefreshControl, ScrollView, StyleSheet, Text, TextInput, View,
 } from 'react-native';
 
 // GANTI dengan alamat dari cloudflared, diakhiri /api
-const API = 'https://sake-pub-entirely-settings.trycloudflare.com/api';
+const API = 'https://founder-dominant-computing-pit.trycloudflare.com/api';
+const BASE = API.replace(/\/api$/, '');   // untuk alamat gambar sampul
 
 // ===================================================================
 // Warna (senada dengan dashboard admin)
@@ -224,6 +225,9 @@ function Main({ session, onLogout }) {
 
 function Katalog({ token, onOrdered }) {
   const [books, setBooks] = useState([]);
+  const [currentPage, setCurrentPage] = useState(1);
+const [hasMore, setHasMore] = useState(true);
+const [loadingMore, setLoadingMore] = useState(false);
   const [categories, setCategories] = useState([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -232,39 +236,69 @@ function Katalog({ token, onOrdered }) {
   const [category, setCategory] = useState(null);
   const [selected, setSelected] = useState(null);
 
-  const load = useCallback(async () => {
-    try {
-      const [b, c] = await Promise.all([
-        request('/books', token),
-        request('/categories', token),
-      ]);
-
-      setBooks(b.data);
-      setCategories(c.data);
-      setError('');
-    } catch (e) {
-      setError(e.message);
-    }
-  }, [token]);
-
-  useEffect(() => {
-    load().finally(() => setLoading(false));
-  }, [load]);
-
-  async function refresh() {
-    setRefreshing(true);
-    await load();
-    setRefreshing(false);
+  
+// Pencarian, filter, dan pagination dikerjakan oleh API
+const load = useCallback(async (page = 1, append = false) => {
+  if (append) {
+    setLoadingMore(true);
   }
 
-  const shown = useMemo(() => {
-    const q = search.trim().toLowerCase();
+  const params = [
+    'per_page=10',
+    'page=' + page,
+  ];
 
-    return books.filter((b) =>
-      (!q || b.title.toLowerCase().includes(q) || b.author.toLowerCase().includes(q)) &&
-      (!category || b.category?.id === category)
-    );
-  }, [books, search, category]);
+  if (search.trim()) {
+    params.push('search=' + encodeURIComponent(search.trim()));
+  }
+
+  if (category) {
+    params.push('category_id=' + category);
+  }
+
+  try {
+    const [b, c] = await Promise.all([
+      request('/books?' + params.join('&'), token),
+      request('/categories', token),
+    ]);
+
+    // Jika halaman pertama, ganti daftar.
+    // Jika halaman berikutnya, tambahkan buku.
+    setBooks(oldBooks => append ? [...oldBooks, ...b.data] : b.data);
+
+    setCategories(c.data);
+    setCurrentPage(b.meta.current_page);
+    setHasMore(b.meta.current_page < b.meta.last_page);
+    setError('');
+  } catch (e) {
+    setError(e.message);
+  } finally {
+    setLoadingMore(false);
+    setLoading(false);
+  }
+}, [token, search, category]);
+
+// Tunggu 400 ms setelah berhenti mengetik
+useEffect(() => {
+  const timer = setTimeout(() => {
+    load(1, false);
+  }, 400);
+
+  return () => clearTimeout(timer);
+}, [load]);
+
+// Memuat halaman berikutnya ketika daftar mencapai bagian bawah
+const loadNext = useCallback(() => {
+  if (loading || loadingMore || !hasMore) return;
+
+  load(currentPage + 1, true);
+}, [loading, loadingMore, hasMore, currentPage, load]);
+
+ async function refresh() {
+  setRefreshing(true);
+  await load(1, false);
+  setRefreshing(false);
+}
 
   if (loading) {
     return <Center><ActivityIndicator color={C.primary} size="large" /></Center>;
@@ -291,16 +325,40 @@ function Katalog({ token, onOrdered }) {
       </ScrollView>
 
       {error ? <Text style={[s.errorBox, s.mx]}>{error}</Text> : null}
-
+      
       <FlatList
-        data={shown}
+        data={books}
         keyExtractor={(b) => String(b.id)}
         contentContainerStyle={s.listPad}
-        refreshControl={
-          <RefreshControl refreshing={refreshing} onRefresh={refresh} colors={[C.primary]} tintColor={C.primary} />
+        onEndReached={loadNext}
+        onEndReachedThreshold={0.5}
+        ListFooterComponent={
+          loadingMore ? (
+            <View style={{ padding: 16, alignItems: 'center' }}>
+              <ActivityIndicator
+                color={C.primary}
+                size="large"
+              />
+              <Text style={{ color: C.muted, marginTop: 8 }}>
+                Memuat halaman {currentPage + 1}...
+              </Text>
+            </View>
+          ) : null
         }
-        ListEmptyComponent={<Text style={s.empty}>Tidak ada buku yang cocok.</Text>}
-        renderItem={({ item }) => <BookCard book={item} onPress={() => setSelected(item)} />}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={refresh}
+            colors={[C.primary]}
+            tintColor={C.primary}
+          />
+        }
+        ListEmptyComponent={
+          <Text style={s.empty}>Tidak ada buku yang cocok.</Text>
+        }
+        renderItem={({ item }) => (
+          <BookCard book={item} onPress={() => setSelected(item)} />
+        )}
       />
 
       <OrderSheet
@@ -309,7 +367,7 @@ function Katalog({ token, onOrdered }) {
         onClose={() => setSelected(null)}
         onDone={() => {
           setSelected(null);
-          load();
+          load(1, false);
           onOrdered();
         }}
       />
@@ -322,9 +380,9 @@ function BookCard({ book, onPress }) {
 
   return (
     <Pressable onPress={onPress} style={({ pressed }) => [s.card, pressed && s.pressed]}>
-      <View style={s.cover}>
-        <Text style={s.coverText}>{inisial(book.title)}</Text>
-      </View>
+      {book.cover_url
+        ? <Image source={{ uri: BASE + book.cover_url }} style={s.cover} />
+        : <View style={s.cover}><Text style={s.coverText}>{inisial(book.title)}</Text></View>}
 
       <View style={s.flex}>
         <Text style={s.cardTitle} numberOfLines={2}>{book.title}</Text>
@@ -473,6 +531,26 @@ function Pesanan({ token }) {
     setRefreshing(false);
   }
 
+  function cancel(order) {
+    Alert.alert('Batalkan pesanan?', order.book ? order.book.title : '', [
+      { text: 'Tidak', style: 'cancel' },
+      {
+        text: 'Batalkan',
+        style: 'destructive',
+        onPress: async () => {
+          try {
+            await request('/orders/' + order.id + '/cancel', token, {
+              method: 'POST',
+            });
+            load();
+          } catch (e) {
+            Alert.alert('Gagal membatalkan', e.message);
+          }
+        },
+      },
+    ]);
+  }
+
   if (loading) {
     return <Center><ActivityIndicator color={C.primary} size="large" /></Center>;
   }
@@ -504,6 +582,18 @@ function Pesanan({ token }) {
                 <Text style={s.muted}>{item.quantity} buku</Text>
                 <Text style={s.price}>{rupiah(item.total_price)}</Text>
               </View>
+
+              {item.status === 'pending' ? (
+                <Pressable
+                  onPress={() => cancel(item)}
+                  style={({ pressed }) => [
+                    s.cancelBtn,
+                    pressed && s.pressed,
+                  ]}
+                >
+                  <Text style={s.cancelText}>Batalkan pesanan</Text>
+                </Pressable>
+              ) : null}
             </View>
           </View>
         );
@@ -713,6 +803,18 @@ const s = StyleSheet.create({
   cardTitle: { color: C.text, fontWeight: '700', fontSize: 15, marginVertical: 2 },
   cardFoot: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 8 },
   price: { color: C.text, fontWeight: '700' },
+  cancelBtn: {
+    marginTop: 10,
+    borderRadius: 10,
+    paddingVertical: 9,
+    alignItems: 'center',
+    borderColor: C.danger + '66',
+    borderWidth: 1,
+  },
+  cancelText: {
+    color: C.danger,
+    fontWeight: '700',
+  },
   badge: { borderRadius: 999, paddingHorizontal: 10, paddingVertical: 3 },
   badgeText: { fontSize: 12, fontWeight: '700' },
   backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.6)' },
